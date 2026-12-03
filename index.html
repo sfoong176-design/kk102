@@ -1,0 +1,330 @@
+/* ==========================================================================
+   [핵심 설정] 아래 regionKeyword 한 단어만 바꾸면
+   제목·본문·전화/문자·지도 좌표·거점 마커·실제 행정동 태그까지 자동 변경됩니다!
+   예시: "인천시", "수원시", "구미시", "대구시", "부산시", "대전시", "천안시", "제주시" 등
+   ========================================================================== */
+const SITE_CONFIG = {
+    regionKeyword: "덕양구",       // <-- 원하는 지역명(시/군/구) 한 단어만 수정하세요!
+    phoneNumber: "010-7714-3650"   // <-- 전화번호 수정 시 전체 버튼/태그 일괄 변경
+};
+
+/* 기본 내장 데이터 (인천시 - 즉시 로딩용) */
+const PRESET_INCHEON = {
+    center: [37.4563, 126.7052],
+    zoom: 11,
+    points: [
+        { name: "부평구 출동 거점", lat: 37.5070, lng: 126.7218 },
+        { name: "남동구 출동 거점", lat: 37.4480, lng: 126.7315 },
+        { name: "서구·청라·검단 거점", lat: 37.5455, lng: 126.6760 },
+        { name: "연수구·송도 거점", lat: 37.4102, lng: 126.6783 },
+        { name: "미추홀구 출동 거점", lat: 37.4636, lng: 126.6503 },
+        { name: "계양구 출동 거점", lat: 37.5374, lng: 126.7377 },
+        { name: "중구·영종도 거점", lat: 37.4738, lng: 126.6216 },
+        { name: "동구 출동 거점", lat: 37.4739, lng: 126.6432 }
+    ],
+    areas: {
+        "부평구": ["부평동", "십정동", "산곡동", "청천동", "갈산동", "삼산동", "부개동", "일신동", "구산동"],
+        "남동구": ["구월동", "간석동", "만수동", "장수동", "서창동", "운연동", "남촌동", "수산동", "도림동", "논현동", "고잔동"],
+        "서구 (청라·검단)": ["청라동", "가정동", "석남동", "가좌동", "신현동", "원창동", "연희동", "심곡동", "공촌동", "시천동", "백석동", "검암동", "경서동", "당하동", "원당동", "마전동", "불로동", "대곡동", "금곡동", "오류동", "왕길동"],
+        "연수구 (송도)": ["송도동", "옥련동", "선학동", "연수동", "청학동", "동춘동"],
+        "미추홀구": ["주안동", "숭의동", "용현동", "학익동", "도화동", "문학동", "관교동"],
+        "계양구": ["효성동", "계산동", "작전동", "서운동", "임학동", "용종동", "병방동", "박촌동", "동양동", "귤현동", "장기동"],
+        "중구·동구·강화": ["신포동", "연안동", "신흥동", "도원동", "율목동", "동인천동", "북성동", "송월동", "중산동", "운서동", "운남동", "운북동", "만석동", "화수동", "송현동", "송림동", "금창동", "강화읍"]
+    }
+};
+
+function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, function (ch) {
+        const map = { "&": "&", "<": "<", ">": ">", '"': """, "'": "'" };
+        return map[ch];
+    });
+}
+
+/* 지역명을 기반으로 좌표 및 실제 하위 구/동/읍/면 데이터를 자동 조회 */
+async function resolveRegionData(region, shortRegion) {
+    // 1. 인천시일 경우 내장 데이터 즉시 반환
+    if (shortRegion === "인천") {
+        return PRESET_INCHEON;
+    }
+
+    // 2. 브라우저 캐시 확인 (이미 조회한 지역은 즉시 로딩)
+    const cacheKey = `region_auto_data_v1_${region}`;
+    try {
+        const cached = localStorage.getItem(cacheKey);
+        if (cached) {
+            return JSON.parse(cached);
+        }
+    } catch (e) {}
+
+    // 3. Nominatim API로 해당 지역의 중심 좌표 및 행정구역 경계(relation) 조회
+    const searchCandidates = [region, `${shortRegion}시`, `${shortRegion}군`, `${shortRegion}구`];
+    let place = null;
+
+    for (const query of searchCandidates) {
+        try {
+            const url = `https://nominatim.openstreetmap.org/search?format=json&countrycodes=kr&limit=1&q=${encodeURIComponent(query)}`;
+            const res = await fetch(url, { headers: { "Accept-Language": "ko" } });
+            const list = await res.json();
+            if (list && list.length > 0) {
+                place = list[0];
+                break;
+            }
+        } catch (e) {}
+    }
+
+    if (!place) {
+        return {
+            center: [36.5, 127.8],
+            zoom: 11,
+            points: [{ name: `${region} 중심 출동 거점`, lat: 36.5, lng: 127.8 }],
+            areas: {
+                [`${region} 전 지역`]: [`${shortRegion}시내`, `${shortRegion}전지역`, `${shortRegion}상가`, `${shortRegion}아파트`, `${shortRegion}빌라`, `${shortRegion}원룸`]
+            }
+        };
+    }
+
+    const centerLat = parseFloat(place.lat);
+    const centerLng = parseFloat(place.lon);
+    let points = [];
+    let areas = {};
+
+    // 4. Overpass API로 해당 지역 내부의 실제 구 / 동 / 읍 / 면 명칭 및 좌표 수집
+    try {
+        let overpassQuery = "";
+        if (place.osm_type === "relation" && place.osm_id) {
+            const areaId = 3600000000 + Number(place.osm_id);
+            overpassQuery = `
+                [out:json][timeout:12];
+                area(${areaId})->.searchArea;
+                (
+                  node["place"~"^(suburb|quarter|neighbourhood|town|village)$"]["name"](area.searchArea);
+                  relation["boundary"="administrative"]["admin_level"~"^(6|7|8)$"]["name"](area.searchArea);
+                );
+                out center tags;
+            `;
+        } else {
+            overpassQuery = `
+                [out:json][timeout:12];
+                (
+                  node["place"~"^(suburb|quarter|neighbourhood|town|village)$"]["name"](around:15000,${centerLat},${centerLng});
+                );
+                out center tags;
+            `;
+        }
+
+        const ovRes = await fetch("https://overpass-api.de/api/interpreter", {
+            method: "POST",
+            body: overpassQuery
+        });
+        const ovData = await ovRes.json();
+
+        const guList = [];
+        const dongSet = new Set();
+
+        (ovData.elements || []).forEach(el => {
+            const tags = el.tags || {};
+            const name = (tags["name:ko"] || tags.name || "").trim();
+            if (!name) return;
+
+            const lat = el.lat || (el.center && el.center.lat);
+            const lng = el.lon || (el.center && el.center.lon);
+
+            // 하위 구(예: 팔달구, 분당구 등) 추출
+            if (/구$/.test(name) && name !== region && tags.admin_level === "6" && lat && lng) {
+                guList.push({ name: `${name} 출동 거점`, lat, lng });
+            }
+
+            // 실제 동·읍·면 추출 (숫자동 제외하고 대표 동명 정리)
+            if (/(동|읍|면)$/.test(name) && !/(시|군|구)$/.test(name)) {
+                const cleanDong = name.replace(/[0-9]+(·[0-9]+)?동$/, "동");
+                dongSet.add(cleanDong);
+            }
+        });
+
+        const dongArray = Array.from(dongSet).slice(0, 60);
+
+        if (guList.length > 0) {
+            points = guList.slice(0, 8);
+        } else {
+            points = [{ name: `${region} 중심 출동 거점`, lat: centerLat, lng: centerLng }];
+        }
+
+        if (dongArray.length > 0) {
+            areas[`${region} 주요 권역`] = dongArray;
+        }
+    } catch (e) {}
+
+    // 동 데이터를 못 가져온 경우 기본 태그 폴백
+    if (Object.keys(areas).length === 0) {
+        areas[`${region} 전 지역`] = [
+            `${shortRegion}시내`, `${shortRegion}전지역`, `${shortRegion}중심가`,
+            `${shortRegion}아파트`, `${shortRegion}상가`, `${shortRegion}빌라`, `${shortRegion}원룸`
+        ];
+    }
+
+    const result = {
+        center: [centerLat, centerLng],
+        zoom: 12,
+        points,
+        areas
+    };
+
+    try {
+        localStorage.setItem(cacheKey, JSON.stringify(result));
+    } catch (e) {}
+
+    return result;
+}
+
+document.addEventListener("DOMContentLoaded", async function () {
+    const region = (SITE_CONFIG.regionKeyword || "인천시").trim();
+    const shortRegion = region.replace(/(특별시|광역시|특별자치시|특별자치도|시|군|구)$/, "") || region;
+    const phone = (SITE_CONFIG.phoneNumber || "010-7714-3650").trim();
+    const cleanPhone = phone.replace(/[^0-9]/g, "");
+
+    // 1. 메타 태그 및 브라우저 타이틀 즉시 치환
+    document.title = `${region} 하수구막힘 24시 긴급출동 해결센터 | ${phone}`;
+    const metaDesc = document.getElementById("meta-desc");
+    if (metaDesc) {
+        metaDesc.setAttribute("content", `${region} 전 지역 하수구막힘, 싱크대막힘, 변기막힘, 배관고압세척 24시 긴급출동 전문업체. 최신 내시경 장비 완비, 뚫지 못하면 0원. 즉시 상담 ${phone}`);
+    }
+    const metaKeywords = document.getElementById("meta-keywords");
+    if (metaKeywords) {
+        metaKeywords.setAttribute("content", `${region}하수구막힘, ${shortRegion}하수구막힘, ${region}싱크대막힘, ${region}변기막힘, ${region}고압세척, ${phone}`);
+    }
+
+    // 2. 본문 및 UI 내 지역 키워드 즉시 치환
+    document.querySelectorAll(".js-region").forEach(el => {
+        el.textContent = region;
+    });
+    document.querySelectorAll(".js-region-short").forEach(el => {
+        el.textContent = shortRegion;
+    });
+
+    // 3. 전화번호 텍스트 및 전화/문자 링크 즉시 치환
+    document.querySelectorAll(".js-phone-text").forEach(el => {
+        el.textContent = phone;
+    });
+    document.querySelectorAll(".js-call-link").forEach(el => {
+        el.setAttribute("href", `tel:${cleanPhone}`);
+    });
+    document.querySelectorAll(".js-sms-link").forEach(el => {
+        const smsBody = encodeURIComponent(`${region} 하수구막힘 방문 견적 문의드립니다.`);
+        el.setAttribute("href", `sms:${cleanPhone}?body=${smsBody}`);
+    });
+
+    // 4. 선택된 지역에 맞는 좌표 및 행정동 데이터 자동 로드
+    const activeData = await resolveRegionData(region, shortRegion);
+
+    // 5. 동별 태그 자동 생성
+    const tagsContainer = document.getElementById("tags-container");
+    if (tagsContainer) {
+        tagsContainer.innerHTML = "";
+        Object.keys(activeData.areas).forEach(guName => {
+            const groupDiv = document.createElement("div");
+            groupDiv.className = "gu-tag-group";
+
+            const titleSpan = document.createElement("span");
+            titleSpan.className = "gu-tag-title";
+            titleSpan.textContent = `📍 ${region} ${guName} 하수구막힘 출동 지역`;
+            groupDiv.appendChild(titleSpan);
+
+            const listDiv = document.createElement("div");
+            listDiv.className = "tag-list";
+
+            activeData.areas[guName].forEach(dong => {
+                const tagLink = document.createElement("a");
+                tagLink.href = `tel:${cleanPhone}`;
+                tagLink.className = "dong-tag";
+                tagLink.textContent = `#${dong}하수구막힘`;
+                listDiv.appendChild(tagLink);
+            });
+
+            groupDiv.appendChild(listDiv);
+            tagsContainer.appendChild(groupDiv);
+        });
+    }
+
+    // 6. Leaflet 인터랙티브 지도 및 거점 버튼 자동 생성
+    const mapContainer = document.getElementById("region-map");
+    const controlsContainer = document.getElementById("map-controls");
+
+    if (mapContainer && typeof L !== "undefined") {
+        const map = L.map("region-map", {
+            scrollWheelZoom: false
+        }).setView(activeData.center, activeData.zoom);
+
+        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            attribution: "© OpenStreetMap contributors"
+        }).addTo(map);
+
+        const safePhoneText = escapeHtml(phone);
+        const safeCleanPhone = escapeHtml(cleanPhone);
+
+        function buildPopupHtml(title, buttonLabel) {
+            return (
+                `<div style="text-align:center; padding:4px;">` +
+                `<strong>${escapeHtml(title)}</strong><br>` +
+                `<a href="tel:${safeCleanPhone}" style="display:inline-block; margin-top:6px; background:#ff5722; color:#fff; padding:4px 10px; border-radius:4px; font-weight:bold; text-decoration:none;">📞 ${safePhoneText} ${escapeHtml(buttonLabel)}</a>` +
+                `</div>`
+            );
+        }
+
+        const markerEntries = activeData.points.map(pt => {
+            const marker = L.marker([pt.lat, pt.lng]).addTo(map);
+            marker.bindPopup(buildPopupHtml(pt.name, "연결"));
+            return { pt, marker };
+        });
+
+        function setActiveButton(btnElement) {
+            if (controlsContainer) {
+                controlsContainer.querySelectorAll(".gu-btn").forEach(b => b.classList.remove("active"));
+            }
+            if (btnElement) btnElement.classList.add("active");
+        }
+
+        function focusLocation(lat, lng, title, zoomLevel, btnElement, targetMarker) {
+            map.closePopup();
+            map.flyTo([lat, lng], zoomLevel, { duration: 1.0 });
+
+            if (targetMarker) {
+                targetMarker.setPopupContent(buildPopupHtml(title, "즉시연결")).openPopup();
+            } else {
+                L.popup()
+                    .setLatLng([lat, lng])
+                    .setContent(buildPopupHtml(title, "즉시연결"))
+                    .openOn(map);
+            }
+
+            setActiveButton(btnElement);
+        }
+
+        if (controlsContainer) {
+            controlsContainer.innerHTML = "";
+
+            const allBtn = document.createElement("button");
+            allBtn.type = "button";
+            allBtn.className = "gu-btn active";
+            allBtn.textContent = `${region} 전체`;
+            allBtn.onclick = function () {
+                focusLocation(activeData.center[0], activeData.center[1], `${region} 전체 출동권역`, activeData.zoom, allBtn, null);
+            };
+            controlsContainer.appendChild(allBtn);
+
+            markerEntries.forEach(({ pt, marker }) => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "gu-btn";
+                btn.textContent = pt.name.replace(" 출동 거점", "").replace(" 거점", "");
+                btn.onclick = function () {
+                    focusLocation(pt.lat, pt.lng, pt.name, 13, btn, marker);
+                };
+                controlsContainer.appendChild(btn);
+            });
+        }
+
+        setTimeout(() => {
+            map.invalidateSize();
+        }, 150);
+    }
+});
